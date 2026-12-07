@@ -1,0 +1,39 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Local development files
+local.properties
+**/local.properties
+.gradle/
+.kotlin/
+**/build/
+.idea/
+
+# Node.js dependencies
+**/node_modules/
+
+# Generated APK files
+*.apk
+
+# Logs and temporary backups
+*.log
+firestore.rules.backup
+
+
+# Local AI agent files
+/.agents/
+/skills-lock.json
+

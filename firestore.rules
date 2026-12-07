@@ -1,0 +1,402 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // HELPER FUNCTIONS & AUTHENTICATION CONTEXT
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/profiles/$(request.auth.uid)).data;
+    }
+
+    function isTeacherManager() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+        getUserData().role == 'TEACHER_MANAGER' &&
+        (getUserData().status == 'ACTIVE' || getUserData().status == 'active');
+    }
+
+    function isTeacher() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+        getUserData().role == 'TEACHER' &&
+        (getUserData().status == 'ACTIVE' || getUserData().status == 'active');
+    }
+
+    function isStudent() {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+        getUserData().role == 'STUDENT' &&
+        (getUserData().status == 'ACTIVE' || getUserData().status == 'active');
+    }
+
+    function isAssignedTeacher(studentId) {
+      return isTeacher() &&
+        exists(/databases/$(database)/documents/profiles/$(studentId)) &&
+        get(/databases/$(database)/documents/profiles/$(studentId)).data.assigned_teacher_id == request.auth.uid;
+    }
+
+    // =========================================================================
+    // 1. PROFILES COLLECTION (/profiles/{userId})
+    // =========================================================================
+    match /profiles/{userId} {
+      // Read: Users read their own profile; Teachers read assigned students; Managers read all;
+      // All authenticated users can read active teacher profiles for load-balanced automatic assignment.
+      allow read: if isAuthenticated() && (
+        isOwner(userId) ||
+        isTeacherManager() ||
+        (isTeacher() && resource.data.assigned_teacher_id == request.auth.uid) ||
+        (resource.data.role == 'TEACHER' && (resource.data.status == 'ACTIVE' || resource.data.status == 'active'))
+      );
+
+      // Self-Registration: Strictly STUDENT role, PENDING status, optional active teacher assignment
+      // Manager Provisioning: Managers can register staff members
+      allow create: if (
+        isOwner(userId) &&
+        request.resource.data.id == userId &&
+        request.resource.data.role == 'STUDENT' &&
+        (request.resource.data.status == 'PENDING' || request.resource.data.status == 'pending') &&
+        (
+          (!('assigned_teacher_id' in request.resource.data) || request.resource.data.assigned_teacher_id == null) ||
+          (
+            exists(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)) &&
+            get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.role == 'TEACHER' &&
+            (get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.status == 'ACTIVE' ||
+             get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.status == 'active')
+          )
+        ) &&
+        (request.auth.token.email == null || request.resource.data.email == request.auth.token.email)
+      ) || (
+        isTeacherManager() &&
+        request.resource.data.role in ['STUDENT', 'TEACHER', 'TEACHER_MANAGER']
+      );
+
+      // Update:
+      // - Students can ONLY update personal info (name, phone_number, avatar_url, updated_at)
+      // - Managers can update status, role, assigned_teacher_id, requires_password_change
+      //   (Managers cannot promote themselves or set unauthorized roles like SUPER_ADMIN)
+      // - Students during registration can increment assigned_student_count on active teacher profiles
+      allow update: if isAuthenticated() && (
+        (isOwner(userId) &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['role', 'status', 'assigned_teacher_id', 'email', 'id', 'created_at'])
+        ) ||
+        (isTeacherManager() &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['id', 'created_at', 'email']) &&
+          (!('role' in request.resource.data) || request.resource.data.role in ['STUDENT', 'TEACHER', 'TEACHER_MANAGER']) &&
+          (!isOwner(userId) || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']))
+        ) ||
+        (
+          resource.data.role == 'TEACHER' &&
+          (resource.data.status == 'ACTIVE' || resource.data.status == 'active') &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['assigned_student_count'])
+        )
+      );
+
+      // Hard deletion is prohibited to protect historical relational integrity
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 2. STUDENT PROFILES (/student_profiles/{userId})
+    // =========================================================================
+    match /student_profiles/{userId} {
+      allow read: if isAuthenticated() && (
+        isOwner(userId) ||
+        isTeacherManager() ||
+        (isTeacher() && (resource.data.assigned_teacher_id == request.auth.uid || isAssignedTeacher(userId)))
+      );
+
+      // Initial creation on registration: defaults with 0 memorized progress
+      // Assigned teachers/managers can also initialize missing student_profiles docs
+      allow create: if (
+        isOwner(userId) &&
+        request.resource.data.user_id == userId &&
+        request.resource.data.total_ayahs_memorized == 0 &&
+        request.resource.data.total_surahs_completed == 0 &&
+        (
+          (!('assigned_teacher_id' in request.resource.data) || request.resource.data.assigned_teacher_id == null) ||
+          (
+            exists(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)) &&
+            get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.role == 'TEACHER' &&
+            (get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.status == 'ACTIVE' ||
+             get(/databases/$(database)/documents/profiles/$(request.resource.data.assigned_teacher_id)).data.status == 'active')
+          )
+        )
+      ) || isTeacherManager() || (isTeacher() && isAssignedTeacher(userId) && request.resource.data.user_id == userId);
+
+      // Update:
+      // - Students CANNOT alter teacher-controlled lesson limits (target_sabaq, target_sabqi, target_manzil) or progress
+      // - Assigned teachers or Managers control lesson limits and curriculum progress
+      allow update: if isAuthenticated() && (
+        (isTeacherManager() &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['user_id', 'created_at'])
+        ) ||
+        (isAssignedTeacher(userId) &&
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['user_id', 'created_at', 'assigned_teacher_id'])
+        )
+      );
+
+      allow delete: if isTeacherManager();
+    }
+
+    // =========================================================================
+    // 3. ASSIGNMENTS (/assignments/{assignmentId})
+    // =========================================================================
+    match /assignments/{assignmentId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && resource.data.teacher_id == request.auth.uid && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      // Created exclusively by assigned teacher or manager
+      allow create: if isAuthenticated() && (
+        (isTeacher() && request.resource.data.teacher_id == request.auth.uid && isAssignedTeacher(request.resource.data.student_id)) ||
+        isTeacherManager()
+      ) &&
+      request.resource.data.status == 'ASSIGNED';
+
+      // Update: Strict field-level separation between Student and Teacher
+      allow update: if isAuthenticated() && (
+        // Student submitting recitation or updating practice status
+        (isStudent() &&
+          resource.data.student_id == request.auth.uid &&
+          resource.data.status in ['ASSIGNED', 'PRACTICE_IN_PROGRESS', 'REVISION_REQUESTED'] &&
+          request.resource.data.status in ['PRACTICE_IN_PROGRESS', 'SUBMITTED'] &&
+          request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'submission_timestamp', 'audio_recording_path', 'student_notes', 'notes'])
+        ) ||
+        // Assigned Teacher reviewing or updating assignment parameters
+        (isTeacher() &&
+          resource.data.teacher_id == request.auth.uid &&
+          (
+            // Evaluating submission
+            (resource.data.status in ['SUBMITTED', 'UNDER_REVIEW'] &&
+             request.resource.data.status in ['UNDER_REVIEW', 'APPROVED', 'REVISION_REQUESTED'] &&
+             request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['status', 'reviewed_timestamp', 'teacher_review_notes', 'notes', 'due_date_timestamp'])) ||
+            // Modifying assignment notes or due date
+            request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['notes', 'due_date_timestamp'])
+          )
+        ) ||
+        // Manager reassigning teacher or adjusting due dates
+        (isTeacherManager() &&
+          !request.resource.data.diff(resource.data).affectedKeys()
+            .hasAny(['student_id', 'audio_recording_path', 'submission_timestamp'])
+        )
+      );
+
+      // Deletion only allowed if no submission exists yet (status == ASSIGNED)
+      allow delete: if (isTeacherManager() || (isTeacher() && resource.data.teacher_id == request.auth.uid)) &&
+        resource.data.status == 'ASSIGNED';
+    }
+
+    // =========================================================================
+    // 4. SUBMISSIONS (/submissions/{submissionId})
+    // =========================================================================
+    match /submissions/{submissionId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && resource.data.teacher_id == request.auth.uid && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      // Student creates a submission bound to an authentic assignment
+      allow create: if isStudent() &&
+        request.resource.data.student_id == request.auth.uid &&
+        request.resource.data.status == 'SUBMITTED' &&
+        request.resource.data.audio_recording_url is string &&
+        request.resource.data.audio_recording_url.size() > 0 &&
+        exists(/databases/$(database)/documents/assignments/$(request.resource.data.assignment_id)) &&
+        get(/databases/$(database)/documents/assignments/$(request.resource.data.assignment_id)).data.student_id == request.auth.uid &&
+        get(/databases/$(database)/documents/assignments/$(request.resource.data.assignment_id)).data.teacher_id == request.resource.data.teacher_id;
+
+      // Teacher updating evaluation status on submission
+      allow update: if isAuthenticated() && (
+        (isTeacher() && resource.data.teacher_id == request.auth.uid) || isTeacherManager()
+      ) &&
+      request.resource.data.diff(resource.data).affectedKeys()
+        .hasOnly(['status', 'reviewed_at', 'feedback', 'notes']) &&
+      request.resource.data.status in ['UNDER_REVIEW', 'APPROVED', 'REVISION_REQUESTED'];
+
+      allow delete: if false; // Student submissions are permanent audit artifacts
+    }
+
+    // =========================================================================
+    // 5. TEACHER REVIEWS & MISTAKES (/teacher_reviews, /mistake_records)
+    // =========================================================================
+    match /teacher_reviews/{reviewId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      // Only the assigned teacher or manager can write a review
+      allow create: if isAuthenticated() && (
+        (isTeacher() &&
+         request.resource.data.teacher_id == request.auth.uid &&
+         isAssignedTeacher(request.resource.data.student_id)) ||
+        isTeacherManager()
+      ) &&
+      request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
+
+      allow update: if isAuthenticated() &&
+        resource.data.teacher_id == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['written_feedback', 'voice_feedback_url', 'rating', 'grade', 'notes']);
+
+      allow delete: if false;
+    }
+
+    match /mistake_records/{mistakeId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      allow create: if isAuthenticated() && (
+        (isTeacher() && request.resource.data.teacher_id == request.auth.uid && isAssignedTeacher(request.resource.data.student_id)) ||
+        isTeacherManager()
+      ) &&
+      request.resource.data.surah_number >= 1 && request.resource.data.surah_number <= 114;
+
+      allow update: if isAuthenticated() && resource.data.teacher_id == request.auth.uid;
+      allow delete: if isAuthenticated() && (resource.data.teacher_id == request.auth.uid || isTeacherManager());
+    }
+
+    // =========================================================================
+    // 6. VERIFIED PROGRESS (/verified_progress/{progressId})
+    // =========================================================================
+    match /verified_progress/{progressId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      // Only created when an assigned teacher approves recitation
+      allow create: if isAuthenticated() && (
+        (isTeacher() &&
+         request.resource.data.verified_by_teacher_id == request.auth.uid &&
+         isAssignedTeacher(request.resource.data.student_id)) ||
+        isTeacherManager()
+      ) &&
+      request.resource.data.status == 'VERIFIED' &&
+      request.resource.data.surah_number >= 1 && request.resource.data.surah_number <= 114;
+
+      // Verified progress cannot be rewritten or deleted
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 7. HIFZ LOGS & REVISION SCHEDULES
+    // =========================================================================
+    match /hifz_logs/{logId} {
+      allow read: if isAuthenticated() && (
+        (isStudent() && resource.data.student_id == request.auth.uid) ||
+        (isTeacher() && isAssignedTeacher(resource.data.student_id)) ||
+        isTeacherManager()
+      );
+
+      allow create: if isStudent() &&
+        request.resource.data.student_id == request.auth.uid &&
+        request.resource.data.status == 'PENDING_REVIEW';
+
+      allow update: if isAuthenticated() && (
+        (isTeacher() && resource.data.teacher_id == request.auth.uid &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'grade', 'teacherReview', 'notes'])) ||
+        isTeacherManager()
+      );
+
+      allow delete: if false;
+    }
+
+    match /revision_schedules/{studentId} {
+      allow read: if isAuthenticated() && (
+        isOwner(studentId) ||
+        (isTeacher() && isAssignedTeacher(studentId)) ||
+        isTeacherManager()
+      );
+
+      allow create, update: if isAuthenticated() && (
+        (isTeacher() && isAssignedTeacher(studentId)) ||
+        isTeacherManager()
+      ) &&
+      request.resource.data.student_id == studentId;
+
+      allow delete: if isTeacherManager();
+    }
+
+    // =========================================================================
+    // 8. AUDIT LOGS (/audit_logs/{logId})
+    // =========================================================================
+    match /audit_logs/{logId} {
+      // Read: Managers read all; users can read logs where they are the actor or target
+      allow read: if isAuthenticated() && (
+        isTeacherManager() ||
+        resource.data.actor_user_id == request.auth.uid ||
+        resource.data.target_user_id == request.auth.uid
+      );
+
+      // Append-only: User must log as themselves or manager; action must be non-empty string
+      allow create: if isAuthenticated() &&
+        (request.resource.data.actor_user_id == request.auth.uid || isTeacherManager()) &&
+        request.resource.data.action is string &&
+        request.resource.data.action.size() > 0;
+
+      // Tamper-proof: Audit logs cannot be updated or deleted by anyone
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 9. PRIVATE STUDENT TASKS (/student_private_tasks/{studentId}/tasks/{taskId})
+    //    Strictly private: ONLY the owning active student may read or write.
+    //    Teachers, Teacher Managers, and other students are denied access.
+    // =========================================================================
+    match /student_private_tasks/{studentId}/tasks/{taskId} {
+      allow read, write: if isAuthenticated() && isOwner(studentId) && isStudent();
+    }
+
+    // =========================================================================
+    // 10. NOTIFICATIONS (/notifications/{notificationId})
+    // =========================================================================
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && resource.data.recipient_id == request.auth.uid;
+
+      allow create: if isAuthenticated() &&
+        request.resource.data.sender_id == request.auth.uid &&
+        request.resource.data.recipient_id is string &&
+        request.resource.data.title is string &&
+        request.resource.data.message is string &&
+        request.resource.data.is_read == false &&
+        (
+          isTeacherManager() ||
+          (isTeacher() && isAssignedTeacher(request.resource.data.recipient_id)) ||
+          (isStudent() &&
+            exists(/databases/$(database)/documents/profiles/$(request.auth.uid)) &&
+            getUserData().assigned_teacher_id == request.resource.data.recipient_id)
+        );
+
+      allow update: if isAuthenticated() &&
+        resource.data.recipient_id == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['is_read', 'read_at']);
+
+      allow delete: if isAuthenticated() && resource.data.recipient_id == request.auth.uid;
+    }
+  }
+}

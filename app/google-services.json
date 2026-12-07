@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "232732079204",
+    "project_id": "hifzi-tracker",
+    "storage_bucket": "hifzi-tracker.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:232732079204:android:80151d247af7dddd669b71",
+        "android_client_info": {
+          "package_name": "Hifzi.tracker"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "232732079204-bof9od1a7sr16o1nrtiv9nruvhlr1c8g.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "Hifzi.tracker",
+            "certificate_hash": "64331822bccbf7b320d38a0a592797e73b99bd3a"
+          }
+        },
+        {
+          "client_id": "232732079204-bvnrua5sqg6eb6nlc23b3nd72o6ihcln.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCX-ogJoK9jBJNxPuoHwp49X7HE9u1BFAI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "232732079204-bvnrua5sqg6eb6nlc23b3nd72o6ihcln.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

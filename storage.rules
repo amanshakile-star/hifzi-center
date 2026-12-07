@@ -1,0 +1,69 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    
+    function isAuthenticated() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function getUserData() {
+      return firestore.get(/databases/(default)/documents/profiles/$(request.auth.uid)).data;
+    }
+
+    function isTeacherManager() {
+      return isAuthenticated() && getUserData().role == 'TEACHER_MANAGER' && getUserData().status == 'ACTIVE';
+    }
+
+    function isTeacher() {
+      return isAuthenticated() && getUserData().role == 'TEACHER' && getUserData().status == 'ACTIVE';
+    }
+
+    function isAssignedTeacher(studentId) {
+      return isTeacher() && firestore.get(/databases/(default)/documents/profiles/$(studentId)).data.assigned_teacher_id == request.auth.uid;
+    }
+
+    // Audio Recitations: /recitations/{studentId}/{fileName}
+    match /recitations/{studentId}/{fileName} {
+      allow read: if isAuthenticated() && (
+        request.auth.uid == studentId ||
+        isAssignedTeacher(studentId) ||
+        isTeacherManager()
+      );
+
+      // Student uploading their recitation recording
+      allow write: if isAuthenticated() &&
+        request.auth.uid == studentId &&
+        request.resource.size < 50 * 1024 * 1024 && // Max 50MB
+        request.resource.contentType.matches('audio/.*');
+
+      allow delete: if isAuthenticated() && (
+        request.auth.uid == studentId ||
+        isTeacherManager()
+      );
+    }
+
+    // Feedback Audio: /feedback/{teacherId}/{fileName}
+    match /feedback/{teacherId}/{fileName} {
+      allow read: if isAuthenticated();
+
+      allow write: if isAuthenticated() &&
+        request.auth.uid == teacherId &&
+        (isTeacher() || isTeacherManager()) &&
+        request.resource.size < 25 * 1024 * 1024 && // Max 25MB
+        request.resource.contentType.matches('audio/.*');
+
+      allow delete: if isAuthenticated() && request.auth.uid == teacherId;
+    }
+
+    // Avatars: /avatars/{userId}/{fileName}
+    match /avatars/{userId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated() &&
+        request.auth.uid == userId &&
+        request.resource.size < 5 * 1024 * 1024 && // Max 5MB
+        request.resource.contentType.matches('image/.*');
+      allow delete: if isAuthenticated() && request.auth.uid == userId;
+    }
+  }
+}
+
